@@ -4,8 +4,9 @@ import json
 import re
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Literal
 
@@ -28,6 +29,10 @@ class DiffError(GitPulseError):
 
 class ModelResponseError(GitPulseError):
     """Raised when the model response does not match GitPulse's contract."""
+
+
+class ModelConfigError(GitPulseError, ValueError):
+    """Raised for invalid model settings; its message is safe to show to the user."""
 
 
 @dataclass(frozen=True)
@@ -56,22 +61,29 @@ class LintFinding:
     message: str
 
 
-_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _COMMIT_HEADER_RE = re.compile(
     r"^(?P<type>[a-z]+)(?:\((?P<scope>[a-z0-9]+(?:-[a-z0-9]+)*)\))?"
     r"(?P<breaking>!)?: (?P<subject>.+)$"
 )
 _COMMIT_PREFIX_RE = re.compile(r"^(?P<type>[a-z]+)(?:\([^)]+\))?!?:\s*")
-_PRIVATE_KEY_BEGIN_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----", re.IGNORECASE
-)
-_PRIVATE_KEY_END_RE = re.compile(
-    r"-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----", re.IGNORECASE
-)
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----", re.IGNORECASE)
+_PRIVATE_KEY_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----", re.IGNORECASE)
+# No leading word boundary, so DB_PASSWORD and clientSecret are matched too.
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(?P<name>api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret)"
-    r"(?P<separator>\s*[:=]\s*)(?P<quote>['\"])(?P<value>[^'\"]{8,})(?P=quote)"
+    r"(?i)(?P<name>api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd"
+    r"|secret(?:[_-]?(?:access[_-]?)?key)?)"
+    r"(?P<separator>['\"]?\s*[:=]\s*)(?P<quote>['\"])(?P<value>[^'\"]{8,})(?P=quote)"
 )
+# Unquoted values are only unambiguous in config files; in code they are usually variables or calls.
+# References such as ${VAR}, {{ var }} and <value> are not literals.
+_UNQUOTED_SECRET_RE = re.compile(
+    r"(?i)^(?P<prefix>\s*(?:-\s+)?(?:export\s+)?[\w.-]*"
+    r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd"
+    r"|secret(?:[_-]?(?:access[_-]?)?key)?)\s*[:=]\s*)"
+    r"(?!\$\{|\$[A-Z_]|\{\{|<|\[)(?P<value>[^\s'\"#]\S{7,}.*)"
+)
+_CONFIG_SUFFIXES = (".env", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".properties", ".toml")
 _PLACEHOLDER_RE = re.compile(
     r"(?i)^(?:your(?:\b|[_-])|example\b|placeholder\b|change\s*me\b|changeme\b|"
     r"replace\b|dummy\b|sample\b|not[-_ ]a[-_ ]real\b|x{4,}$)"
@@ -80,7 +92,7 @@ _TOKEN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
     (
         "google-api-key",
         "high",
-        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
         "Possible Google API key detected; value redacted.",
     ),
     (
@@ -114,6 +126,14 @@ _TOKEN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
         "Dynamic code execution call detected; review its input and necessity.",
     ),
 )
+
+
+def get_repository_root(repository: Path | str, *, timeout_seconds: int = 20) -> Path:
+    """Return the top-level directory of the Git repository containing ``repository``."""
+    result = _run_git(Path(repository).resolve(), ["rev-parse", "--show-toplevel"], timeout_seconds)
+    if result.returncode != 0:
+        raise DiffError("The selected directory is not inside a Git repository.")
+    return Path(result.stdout.strip()).resolve()
 
 
 def _run_git(
@@ -160,11 +180,7 @@ def _get_diff_context(
     include_worktree: bool,
     timeout_seconds: int,
 ) -> tuple[Path, str, str, str]:
-    root_result = _run_git(repository, ["rev-parse", "--show-toplevel"], timeout_seconds)
-    if root_result.returncode != 0:
-        raise DiffError("The selected directory is not inside a Git repository.")
-    repository_root = Path(root_result.stdout.strip()).resolve()
-
+    repository_root = get_repository_root(repository, timeout_seconds=timeout_seconds)
     base_commit = _resolve_commit(repository, base_ref, "base", timeout_seconds)
     head_commit = _resolve_commit(repository, head_ref, "head", timeout_seconds)
     if include_worktree:
@@ -254,6 +270,10 @@ def get_branch_diff(
             "--no-ext-diff",
             "--no-color",
             "--unified=3",
+            # Override local Git settings that rewrite content or path prefixes.
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             *revision_arguments,
             "--",
         ],
@@ -279,7 +299,7 @@ def get_changed_python_files(
     timeout_seconds: int = 20,
     include_worktree: bool = False,
 ) -> tuple[Path, ...]:
-    """Return existing in-repository Python files changed in the selected diff range."""
+    """Return repository-root-relative Python files changed in the selected diff range."""
     if not base_ref.strip():
         raise DiffError("A non-empty base ref is required.")
 
@@ -318,16 +338,32 @@ def get_changed_python_files(
             continue
         if relative_path.is_absolute() or ".." in relative_path.parts:
             continue
-
-        candidate = repository_root / relative_path
-        if candidate.is_symlink() or not candidate.is_file():
-            continue
-        resolved_candidate = candidate.resolve()
-        if not resolved_candidate.is_relative_to(repository_root):
+        # Committed ranges are read from Git, so the current checkout is irrelevant to them.
+        if include_worktree and not _is_regular_file_within(repository_root, relative_path):
             continue
         python_files.append(relative_path)
 
     return tuple(python_files)
+
+
+def _is_regular_file_within(repository_root: Path, relative_path: Path) -> bool:
+    candidate = repository_root / relative_path
+    if candidate.is_symlink() or not candidate.is_file():
+        return False
+    return candidate.resolve().is_relative_to(repository_root)
+
+
+def _read_committed_file(repository_root: Path, revision: str, path: str) -> str | None:
+    """Return a regular file's content at ``revision``, or None for symlinks and missing paths."""
+    tree = _run_git(repository_root, ["ls-tree", "-z", revision, "--", path], 20)
+    if tree.returncode != 0:
+        raise GitPulseError("Git could not inspect a changed Python file.")
+    if not tree.stdout.startswith("100"):
+        return None
+    blob = _run_git(repository_root, ["cat-file", "blob", f"{revision}:{path}"], 20)
+    if blob.returncode != 0:
+        raise GitPulseError("Git could not read a changed Python file.")
+    return blob.stdout
 
 
 def run_ruff_linter(
@@ -335,47 +371,83 @@ def run_ruff_linter(
     repository: Path | str,
     *,
     python_executable: str,
+    revision: str | None = None,
     timeout_seconds: int = 30,
 ) -> list[LintFinding]:
-    """Run Ruff on changed Python files without executing repository code."""
-    if not python_files:
-        return []
+    """Run Ruff on changed Python files without executing repository code.
 
+    ``python_files`` are relative to ``repository``, which must be the repository root. With
+    ``revision``, contents are read from that commit instead of the worktree.
+    """
     repository_root = Path(repository).resolve()
-    safe_paths: list[str] = []
+    if revision is not None and python_files:
+        revision = _resolve_commit(repository_root, revision, "head", 20)
+
+    findings: list[LintFinding] = []
+    worktree_paths: list[str] = []
     for relative_path in python_files:
         path = Path(relative_path)
         if path.is_absolute() or ".." in path.parts:
             raise GitPulseError("Ruff paths must be relative to the repository root.")
-        candidate = repository_root / path
-        if candidate.is_symlink() or not candidate.is_file():
+        if revision is None:
+            if _is_regular_file_within(repository_root, path):
+                worktree_paths.append(str(repository_root / path))
             continue
-        if not candidate.resolve().is_relative_to(repository_root):
-            continue
-        safe_paths.append(path.as_posix())
-    if not safe_paths:
-        return []
-
-    try:
-        result = subprocess.run(
-            [
+        content = _read_committed_file(repository_root, revision, path.as_posix())
+        if content is not None:
+            findings.extend(
+                _invoke_ruff(
+                    python_executable,
+                    ["--stdin-filename", str(repository_root / path), "-"],
+                    repository_root,
+                    input_text=content,
+                    timeout_seconds=timeout_seconds,
+                )
+            )
+    if worktree_paths:
+        findings.extend(
+            _invoke_ruff(
                 python_executable,
-                "-m",
-                "ruff",
-                "check",
-                "--output-format=json",
-                "--",
-                *safe_paths,
-            ],
-            cwd=repository_root,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            shell=False,
+                ["--", *worktree_paths],
+                repository_root,
+                timeout_seconds=timeout_seconds,
+            )
         )
+    return findings
+
+
+def _invoke_ruff(
+    python_executable: str,
+    target_arguments: Sequence[str],
+    repository_root: Path,
+    *,
+    input_text: str | None = None,
+    timeout_seconds: int,
+) -> list[LintFinding]:
+    command = [
+        python_executable,
+        "-m",
+        "ruff",
+        "check",
+        "--no-cache",
+        "--output-format=json",
+        *target_arguments,
+    ]
+    try:
+        # "python -m" imports from the working directory, so never run it inside the reviewed repository.
+        with tempfile.TemporaryDirectory(prefix="gitpulse-ruff-") as working_directory:
+            result = subprocess.run(
+                command,
+                cwd=working_directory,
+                input=input_text,
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                shell=False,
+            )
     except FileNotFoundError as error:
         raise GitPulseError("Ruff was not found in the active Python environment.") from error
     except subprocess.TimeoutExpired as error:
@@ -401,13 +473,16 @@ def run_ruff_linter(
         line_number = location.get("row")
         code = diagnostic.get("code")
         message = diagnostic.get("message")
-        if not all(isinstance(value, str) for value in (file_path, code, message)):
+        if not (isinstance(file_path, str) and isinstance(code, str) and isinstance(message, str)):
             continue
         if not isinstance(line_number, int):
             continue
+        path = Path(file_path)
+        if path.is_absolute() and path.is_relative_to(repository_root):
+            path = path.relative_to(repository_root)
         findings.append(
             LintFinding(
-                file_path=Path(file_path).as_posix(),
+                file_path=path.as_posix(),
                 line_number=line_number,
                 code=code,
                 message=message,
@@ -420,40 +495,81 @@ def _is_placeholder(value: str) -> bool:
     return bool(_PLACEHOLDER_RE.search(value.strip()))
 
 
+def _is_config_file(file_path: str) -> bool:
+    name = file_path.rsplit("/", maxsplit=1)[-1].lower()
+    return name.startswith(".env") or name.endswith(_CONFIG_SUFFIXES)
+
+
+def _iter_diff_lines(diff_text: str) -> Iterator[tuple[str, bool]]:
+    """Yield each diff line with a flag saying whether it is hunk content rather than a header."""
+    old_remaining = new_remaining = 0
+    inside_hunk = False
+    # str.splitlines() would also split on form feeds and U+2028, hiding the rest of a line.
+    for raw_line in diff_text.split("\n"):
+        line = raw_line.removesuffix("\r")
+        if line.startswith("@@"):
+            hunk_match = _HUNK_RE.match(line)
+            old_remaining = int(hunk_match.group(1) or 1) if hunk_match else 0
+            new_remaining = int(hunk_match.group(3) or 1) if hunk_match else 0
+            inside_hunk = True
+            yield line, False
+            continue
+        if line.startswith("diff --git "):
+            inside_hunk = False
+        elif old_remaining <= 0 and new_remaining <= 0 and line.startswith(("--- ", "+++ ")):
+            # Plain unified diffs have no "diff --git" line between files.
+            inside_hunk = False
+        if inside_hunk:
+            if line.startswith("+"):
+                new_remaining -= 1
+            elif line.startswith("-"):
+                old_remaining -= 1
+            elif not line.startswith("\\"):
+                old_remaining -= 1
+                new_remaining -= 1
+        yield line, inside_hunk
+
+
+def _parse_target_path(header_value: str) -> str:
+    """Decode the path from a "+++ " header, including Git's quoted non-ASCII form."""
+    path = header_value.split("\t", maxsplit=1)[0]
+    if len(path) > 1 and path.startswith('"') and path.endswith('"'):
+        try:
+            escaped = path[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape")
+            path = escaped.encode("latin-1").decode("utf-8", "replace")
+        except UnicodeError:
+            path = path[1:-1]
+    return "unknown" if path == "/dev/null" else path.removeprefix("b/")
+
+
 def scan_diff(diff_text: str) -> list[SecurityFinding]:
     """Flag heuristic risks on added lines without retaining matched secrets."""
     findings: list[SecurityFinding] = []
     current_file = "unknown"
     new_line_number: int | None = None
-    inside_hunk = False
 
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            inside_hunk = False
-            new_line_number = None
-            continue
+    for line, is_content in _iter_diff_lines(diff_text):
         if line.startswith("@@"):
             hunk_match = _HUNK_RE.match(line)
-            new_line_number = int(hunk_match.group(1)) if hunk_match else None
-            inside_hunk = True
+            new_line_number = int(hunk_match.group(2)) if hunk_match else None
             continue
-        if not inside_hunk and line.startswith("+++ "):
-            file_path = line[4:]
-            current_file = file_path.removeprefix("b/")
-            if current_file == "/dev/null":
-                current_file = "unknown"
+        if not is_content:
+            if line.startswith("diff --git "):
+                new_line_number = None
+            elif line.startswith("+++ "):
+                current_file = _parse_target_path(line[4:])
             continue
-        if not inside_hunk and line.startswith(("--- ", "index ")):
-            continue
-        if not inside_hunk or new_line_number is None:
+        if new_line_number is None:
             continue
         if line.startswith("+"):
             added_content = line[1:]
             for category, severity, pattern, message in _TOKEN_RULES:
-                match = pattern.search(added_content)
-                if not match:
-                    continue
-                if category == "hardcoded-credential" and _is_placeholder(match.group("value")):
+                matches = pattern.finditer(added_content)
+                if category == "hardcoded-credential":
+                    if _is_config_file(current_file):
+                        matches = chain(matches, _UNQUOTED_SECRET_RE.finditer(added_content))
+                    matches = (m for m in matches if not _is_placeholder(m.group("value")))
+                if next(matches, None) is None:
                     continue
                 findings.append(
                     SecurityFinding(
@@ -465,7 +581,7 @@ def scan_diff(diff_text: str) -> list[SecurityFinding]:
                     )
                 )
             new_line_number += 1
-        elif line.startswith(" "):
+        elif line.startswith(" ") or not line:
             new_line_number += 1
 
     return findings
@@ -528,7 +644,8 @@ def _parse_gitleaks_report(
     findings: list[SecurityFinding] = []
     for item in report_data:
         rule_id = item.get("RuleID", item.get("ruleID", "secret"))
-        file_path = item.get("File", item.get("file", default_file))
+        # Gitleaks leaves File empty for stdin scans.
+        file_path = item.get("File") or item.get("file") or default_file
         line_number = item.get("StartLine", item.get("startLine", item.get("Line", 0)))
         if not isinstance(rule_id, str) or not isinstance(file_path, str):
             continue
@@ -600,22 +717,41 @@ def _redact_assignment(match: re.Match[str]) -> str:
     )
 
 
+def _redact_line(content: str, *, config_file: bool) -> str:
+    content = _SECRET_ASSIGNMENT_RE.sub(_redact_assignment, content)
+    if config_file:
+        content = _UNQUOTED_SECRET_RE.sub(r"\g<prefix>[REDACTED]", content)
+    for _, _, pattern, _ in _TOKEN_RULES[:3]:
+        content = pattern.sub("[REDACTED]", content)
+    return content
+
+
 def redact_sensitive_values(diff_text: str) -> str:
     """Redact recognized credentials and private-key blocks before model input."""
     redacted_lines: list[str] = []
     inside_private_key = False
-    inside_hunk = False
+    config_file = False
 
-    for line in diff_text.splitlines():
+    for line, is_content in _iter_diff_lines(diff_text):
         if line.startswith("diff --git "):
-            inside_hunk = False
+            inside_private_key = False
+            config_file = False
             redacted_lines.append(line)
             continue
         if line.startswith("@@"):
-            inside_hunk = True
-            redacted_lines.append(line)
+            # Git copies source text after the second "@@", so it can contain secrets too.
+            hunk_match = _HUNK_RE.match(line)
+            header_end = hunk_match.end() if hunk_match else 0
+            redacted_lines.append(
+                line[:header_end] + _redact_line(line[header_end:], config_file=config_file)
+            )
             continue
-        if not inside_hunk and line.startswith(("+++ ", "--- ", "index ")):
+        if not is_content and line.startswith(("+++ ", "--- ", "index ")):
+            if line.startswith(("+++ ", "--- ")):
+                path = _parse_target_path(line[4:])
+                # A deleted file has "+++ /dev/null", so keep what its "---" line said.
+                if path != "unknown":
+                    config_file = _is_config_file(path)
             redacted_lines.append(line)
             continue
 
@@ -633,10 +769,7 @@ def redact_sensitive_values(diff_text: str) -> str:
             inside_private_key = not bool(_PRIVATE_KEY_END_RE.search(content))
             continue
 
-        content = _SECRET_ASSIGNMENT_RE.sub(_redact_assignment, content)
-        for _, _, pattern, _ in _TOKEN_RULES[:3]:
-            content = pattern.sub("[REDACTED]", content)
-        redacted_lines.append(f"{prefix}{content}")
+        redacted_lines.append(f"{prefix}{_redact_line(content, config_file=config_file)}")
 
     return "\n".join(redacted_lines)
 
@@ -721,7 +854,7 @@ def parse_model_review(response_text: str) -> ModelReview:
     candidate = response_text.strip()
     if candidate.startswith("```"):
         fenced_match = re.fullmatch(
-            r"```json\s*\r?\n(.*?)\r?\n```",
+            r"```(?:json)?\s*\r?\n(.*?)\r?\n```",
             candidate,
             flags=re.IGNORECASE | re.DOTALL,
         )
@@ -737,6 +870,9 @@ def parse_model_review(response_text: str) -> ModelReview:
 
     change_type = _clean_text(payload.get("change_type"), "change_type", 20).lower()
     scope_value = payload.get("scope")
+    # Small models often send "" or "null" instead of JSON null.
+    if isinstance(scope_value, str) and scope_value.strip().lower() in {"", "null", "none"}:
+        scope_value = None
     if scope_value is not None:
         scope_value = _clean_text(scope_value, "scope", 40).lower().replace("_", "-")
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", scope_value):
@@ -762,11 +898,15 @@ def parse_model_review(response_text: str) -> ModelReview:
 
 
 def _escape_markdown(value: str) -> str:
-    return re.sub(r"([\\`*_{}\[\]()#+.!|>])", r"\\\1", value)
+    return re.sub(r"([\\`*_{}\[\]()#+.!|<>])", r"\\\1", value)
 
 
 def _code_span(value: str) -> str:
-    return f"`{value.replace('`', '\\`')}`"
+    # Backslashes do not escape inside code spans, so use a longer backtick fence instead.
+    longest_run = max((len(run) for run in re.findall(r"`+", value)), default=0)
+    fence = "`" * (longest_run + 1)
+    padding = " " if value.startswith("`") or value.endswith("`") else ""
+    return f"{fence}{padding}{value}{padding}{fence}"
 
 
 def render_report(
@@ -827,11 +967,11 @@ def render_report(
     if findings:
         for finding in findings:
             location = f"{finding.file_path}:{finding.line_number}"
-            lines.append(
-                f"- **{finding.severity.upper()}** at {_code_span(location)}: {finding.message}"
-            )
+            lines.append(f"- **{finding.severity.upper()}** at {_code_span(location)}: {finding.message}")
     else:
-        lines.append("No findings were detected by the selected scanners. This is not proof that the change is secure.")
+        lines.append(
+            "No findings were detected by the selected scanners. This is not proof that the change is secure."
+        )
 
     lines.extend(["", "## Linter Results", "", f"**Python lint (Ruff):** {lint_status.title()}", ""])
     if lint_note:
@@ -841,8 +981,7 @@ def render_report(
             for finding in lint_findings:
                 location = f"{finding.file_path}:{finding.line_number}"
                 lines.append(
-                    f"- {_code_span(location)} **{finding.code}**: "
-                    f"{_escape_markdown(finding.message)}"
+                    f"- {_code_span(location)} **{finding.code}**: {_escape_markdown(finding.message)}"
                 )
         else:
             lines.append("Ruff found no issues in changed Python files.")

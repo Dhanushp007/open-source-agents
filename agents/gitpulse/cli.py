@@ -1,27 +1,29 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
-from google.adk.workflow._errors import DynamicNodeFailError
-from google.genai.errors import APIError as GenAIAPIError
-from litellm.exceptions import APIError as LiteLLMAPIError
 
-if __package__:
+# The TYPE_CHECKING branch lets type checkers resolve these names to one definition.
+if TYPE_CHECKING or __package__:
     from .core import (
         DEFAULT_MAX_DIFF_BYTES,
         DiffError,
         GitPulseError,
         LintFinding,
         LintStatus,
+        ModelConfigError,
         ModelReview,
         ModelStatus,
         build_review_prompt,
         fetch_pull_request_head,
         get_branch_diff,
         get_changed_python_files,
+        get_repository_root,
         lint_conventional_commit,
         parse_model_review,
         redact_sensitive_values,
@@ -39,12 +41,14 @@ else:
         GitPulseError,
         LintFinding,
         LintStatus,
+        ModelConfigError,
         ModelReview,
         ModelStatus,
         build_review_prompt,
         fetch_pull_request_head,
         get_branch_diff,
         get_changed_python_files,
+        get_repository_root,
         lint_conventional_commit,
         parse_model_review,
         redact_sensitive_values,
@@ -70,6 +74,11 @@ def run_model_review(
         from .agent import run_adk_review
     else:
         from agent import run_adk_review
+    import litellm
+
+    # The CLI reports failures in one line; hide the libraries' duplicate tracebacks and banners.
+    logging.getLogger("google_adk").setLevel(logging.CRITICAL)
+    litellm.suppress_debug_info = True
 
     return parse_model_review(run_adk_review(prompt, model_name, mode=mode))
 
@@ -78,7 +87,7 @@ def _read_diff_file(diff_path: Path, max_bytes: int) -> str:
     try:
         if diff_path.stat().st_size > max_bytes:
             raise DiffError(f"Diff file exceeds the {max_bytes:,}-byte limit.")
-        diff_text = diff_path.read_text(encoding="utf-8")
+        diff_text = diff_path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as error:
         raise DiffError("Diff file must be UTF-8 text.") from error
     except OSError as error:
@@ -167,7 +176,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _lint_commit_message(args: argparse.Namespace) -> int:
     try:
-        message = args.message if args.message is not None else args.message_file.read_text(encoding="utf-8")
+        message = (
+            args.message if args.message is not None else args.message_file.read_text(encoding="utf-8-sig")
+        )
     except (OSError, UnicodeDecodeError) as error:
         print(f"GitPulse: could not read the commit message ({type(error).__name__}).", file=sys.stderr)
         return 2
@@ -188,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.diff_file:
-            if args.head_ref or args.pr_number or args.include_worktree:
+            if args.head_ref or args.pr_number is not None or args.include_worktree:
                 raise DiffError("--head-ref, --pr-number, and --include-worktree require --base.")
             diff_text = _read_diff_file(args.diff_file, args.max_diff_bytes)
             base_ref = f"diff file: {args.diff_file.name}"
@@ -261,8 +272,9 @@ def main(argv: list[str] | None = None) -> int:
                 if changed_python_files:
                     lint_findings = run_ruff_linter(
                         changed_python_files,
-                        args.repository,
+                        get_repository_root(args.repository),
                         python_executable=sys.executable,
+                        revision=None if args.include_worktree else head_ref,
                     )
                     lint_status = "completed"
                 else:
@@ -294,18 +306,13 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     review = run_model_review(prompt, args.model, args.mode)
                     model_status = "completed"
-                except (
-                    GenAIAPIError,
-                    LiteLLMAPIError,
-                    DynamicNodeFailError,
-                    GitPulseError,
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                ) as error:
+                # Providers and ADK raise unrelated exception types; none may discard the report.
+                except Exception as error:  # noqa: BLE001
                     model_status = "failed"
+                    # Only our own configuration messages are known not to echo request data.
+                    detail = f": {error}" if isinstance(error, ModelConfigError) else ""
                     print(
-                        f"GitPulse: {args.mode} review failed ({type(error).__name__}); "
+                        f"GitPulse: {args.mode} review failed ({type(error).__name__}{detail}); "
                         "the report will still include deterministic findings.",
                         file=sys.stderr,
                     )
@@ -329,7 +336,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(f"Wrote report: {output_path}")
-    print(f"Heuristic findings: {len(findings)}")
+    print(f"Security findings: {len(findings)}")
+    print(f"Lint findings: {len(lint_findings)}")
     if model_status == "failed":
         return 3
     if lint_status == "failed":

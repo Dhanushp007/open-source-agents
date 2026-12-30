@@ -23,7 +23,7 @@
 
 ## Technical Stack
 
-- **Language & Runtime**: Python 3.10+
+- **Language & Runtime**: Python 3.11+
 - **Agent Framework / Core Library**: Google Agent Development Kit (ADK) Python 2.13.0
 - **Models**: Gemma 3 4B through local Ollama, or optional Gemini 3.5 Flash-Lite `gemini-3.5-flash-lite` through the Gemini API; offline mode does not load a model
 - **External APIs / Tools**: Local Git executable, Ruff, optional Gitleaks CLI, optional local Ollama service, and optional Gemini API. PR heads are fetched through Git refs; no GitHub API or MCP server is used.
@@ -60,7 +60,7 @@ flowchart TD
 
 ## Prerequisites
 
-Required: Python 3.10+, Git, and the fork's `upstream` remote. Ruff is installed with the Python requirements. GitPulse has been tested on Windows with Python 3.14.3; the macOS/Linux setup commands are documented but have not been verified here.
+Required: Python 3.11+ (required by the pinned Google ADK), Git, and the fork's `upstream` remote. Ruff is installed with the Python requirements. GitPulse has been tested on Windows with Python 3.14.3, and its automated tests also with Python 3.11; the macOS/Linux setup commands are documented but have not been verified here.
 
 Optional: Install the standalone Gitleaks CLI v8.30.1 from its [official releases](https://github.com/gitleaks/gitleaks/releases) for dedicated secret scanning; it is not a Python package. Its real binary was smoke-tested on temporary diffs and a temporary Git repository. Install Ollama and `gemma3:4b` for local AI review. Gemini API review needs a Google AI Studio API key, sends the redacted diff to Google's API, and may consume quota or incur charges; check current account pricing and limits before use.
 
@@ -88,7 +88,7 @@ No `.env` file is needed for offline mode or local Ollama defaults. To use Gemin
 | :--------------------- | :---------------------- | :------------------------- | :----------------------------------------------------------------------------- |
 | `GITPULSE_MODEL`     | No                      | `gemma3:4b`              | Local Ollama Gemma 3 model tag used in `ollama` mode                         |
 | `OLLAMA_API_BASE`    | No                      | `http://localhost:11434` | Ollama endpoint. Use a remote endpoint only if you intend to send diffs there. |
-| `GITPULSE_API_MODEL` | No                      | `gemini-3.5-flash-lite`  | Gemini API model ID used in `gemini-api` mode                                |
+| `GITPULSE_API_MODEL` | No                      | `gemini-3.5-flash-lite`  | Gemini API model ID (`gemini-*` only) used in `gemini-api` mode              |
 | `GEMINI_API_KEY`     | Only for `gemini-api` | *None*                   | Google AI Studio key. Keep it in ignored `.env` or the process environment.  |
 
 ---
@@ -105,6 +105,8 @@ On macOS/Linux, use `./.venv/bin/python cli.py review --base upstream/main`.
 
 GitPulse writes `PULL_REQUEST_REVIEW.md` in this directory. The file is ignored by Git. Read it for the suggested commit, scanner findings, Ruff results, and any model summary.
 
+Ruff checks the changed Python files as they exist in the reviewed commit, so a PR or branch is linted without checking it out. With `--include-worktree`, it checks the files on disk instead.
+
 To review another target, choose one option:
 
 | Target                                                | Command option                                                     |
@@ -116,7 +118,9 @@ To review another target, choose one option:
 
 Remote branches must be fetched before using `--head-ref`. PR mode fetches `refs/pull/<number>/head` into a private ref without checking out the PR. Other forges can be reviewed by fetching their source branch and passing it with `--head-ref`.
 
-For a semantic review, add `--mode ollama` after starting Ollama, or `--mode gemini-api` after setting `GEMINI_API_KEY` in `.env`. To use dedicated secret scanning, install Gitleaks and add `--secret-scanner gitleaks` (or `both`). Gitleaks findings/failure skip AI review so possible secrets are not sent to a model.
+For a semantic review, add `--mode ollama` after starting Ollama, or `--mode gemini-api` after setting `GEMINI_API_KEY` in `.env`. Ollama mode sizes the context window to the diff, up to 32,768 tokens (roughly 90 KB); a larger diff is not sent, so the model never reviews a silently truncated change.
+
+To use dedicated secret scanning, install Gitleaks and add `--secret-scanner gitleaks` (or `both`). Gitleaks findings/failure skip AI review so possible secrets are not sent to a model. When `OLLAMA_API_BASE` points to this machine, GitPulse adds it to `NO_PROXY` so the diff does not pass through an HTTP proxy.
 
 Other useful switches:
 
@@ -155,8 +159,6 @@ Review the changes in my current branch relative to `upstream/main`.
 
 This sample was produced by a local Gemma 3 4B smoke run; model wording can vary.
 
-```
-
 ---
 
 ## How to Test
@@ -169,13 +171,20 @@ agents\gitpulse\.venv\Scripts\python.exe -m pytest agents/gitpulse/tests -q
 
 On macOS/Linux, use `agents/gitpulse/.venv/bin/python -m pytest agents/gitpulse/tests -q`.
 
+Lint and formatting settings are in `ruff.toml`. Check them with:
+
+```powershell
+agents\gitpulse\.venv\Scripts\python.exe -m ruff check agents/gitpulse
+agents\gitpulse\.venv\Scripts\python.exe -m ruff format --check agents/gitpulse
+```
+
 For a separate live-model smoke test, run the bundled sample diff with `--mode ollama` or `--mode gemini-api`. Gemini 3.5 Flash-Lite completed a smoke review on the bundled harmless diff. Gitleaks v8.30.1 detected a synthetic test key, redacted it from the report, and correctly blocked model submission. Automated tests do not require either model or Gitleaks.
 
 ---
 
 ## Security & Privacy Considerations
 
-- **Secrets Handling**: `.env` is ignored by Git. Recognized credentials are redacted from model input and findings, but the heuristic redactor is not complete; review sensitive diffs before using any non-local endpoint.
+- **Secrets Handling**: `.env` is ignored by Git. Recognized credentials are redacted from model input and findings, but the heuristic redactor is not complete; review sensitive diffs before using any non-local endpoint. Unquoted values are recognized only in `.env`, YAML, TOML, INI, `.cfg`, `.conf`, and `.properties` files.
 - **Data Privacy**: The default `OLLAMA_API_BASE` is localhost. `gemini-api` sends the redacted diff to Google's API; redaction can miss secrets. Gitleaks findings block model submission by default. PR head fetching uses the configured Git remote and credentials. No GitHub API or external posting is performed.
 - **Safety**: The model has no tools. GitPulse invokes Git with argument arrays and never executes diff content. Normal reviews are read-only; explicit `--pr-number` use fetches the PR head into `refs/gitpulse/pull/<number>/head` without changing the checked-out branch or worktree. GitPulse does not modify source files, commit, push, or post reviews.
 

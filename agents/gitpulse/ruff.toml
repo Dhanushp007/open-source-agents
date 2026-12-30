@@ -1,0 +1,6 @@
+line-length = 110
+target-version = "py311"
+
+[lint.isort]
+# Tests import the package as agents.gitpulse from the repository root.
+known-first-party = ["agents"]

@@ -4,14 +4,24 @@ import asyncio
 import os
 import uuid
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
+
+# LiteLLM otherwise downloads its price list from GitHub when first imported.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 from google.adk.agents import LlmAgent
 from google.adk.models import Gemini, Gemma3Ollama
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+
+if TYPE_CHECKING or __package__:
+    from .core import ModelConfigError
+else:
+    from core import ModelConfigError
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -19,6 +29,7 @@ APP_NAME = "gitpulse"
 USER_ID = "local-reviewer"
 DEFAULT_MODEL_NAME = os.getenv("GITPULSE_MODEL", "gemma3:4b")
 DEFAULT_API_MODEL_NAME = os.getenv("GITPULSE_API_MODEL", "gemini-3.5-flash-lite")
+MAX_OLLAMA_CONTEXT = 32_768
 
 AGENT_INSTRUCTION = """
 You are GitPulse, a local pull-request review assistant. The user message includes a
@@ -36,24 +47,53 @@ adds those independently.
 """.strip()
 
 
+def _bypass_proxy_for_local_ollama() -> None:
+    """Keep diffs bound for a loopback Ollama server from being routed through an HTTP proxy."""
+    host = urlsplit(os.getenv("OLLAMA_API_BASE", "http://localhost:11434")).hostname
+    if host not in {"localhost", "127.0.0.1", "::1"}:
+        return
+    for variable in ("NO_PROXY", "no_proxy"):
+        entries = [entry for entry in os.environ.get(variable, "").split(",") if entry]
+        if host not in entries:
+            os.environ[variable] = ",".join([*entries, host])
+
+
+def _ollama_context_size(prompt: str) -> int:
+    """Size the context window to the prompt; Ollama silently drops whatever does not fit."""
+    # About three bytes per token errs on the large side for code; 1024 is left for the reply.
+    needed = len((AGENT_INSTRUCTION + prompt).encode("utf-8")) // 3 + 1024
+    if needed > MAX_OLLAMA_CONTEXT:
+        raise ModelConfigError(
+            f"The diff needs about {needed:,} tokens, over the {MAX_OLLAMA_CONTEXT:,}-token local limit; "
+            "review a smaller change or use --mode gemini-api."
+        )
+    return max(4096, -(-needed // 4096) * 4096)
+
+
 def create_agent(
     mode: Literal["ollama", "gemini-api"] = "ollama",
     model_name: str | None = None,
+    num_ctx: int | None = None,
 ) -> LlmAgent:
     if mode == "ollama":
         selected_model = (model_name or DEFAULT_MODEL_NAME).strip()
         if not selected_model.startswith("gemma3:"):
-            raise ValueError("GitPulse's Ollama adapter requires a gemma3 model tag.")
-        model = Gemma3Ollama(model=f"ollama/{selected_model}")
+            raise ModelConfigError("GitPulse's Ollama adapter requires a gemma3 model tag.")
+        _bypass_proxy_for_local_ollama()
+        options = {} if num_ctx is None else {"num_ctx": num_ctx}
+        model = Gemma3Ollama(model=f"ollama/{selected_model}", **options)
     elif mode == "gemini-api":
         if not os.getenv("GEMINI_API_KEY", "").strip():
-            raise ValueError("Set GEMINI_API_KEY to use the Gemini API mode.")
+            raise ModelConfigError("Set GEMINI_API_KEY to use the Gemini API mode.")
         selected_model = (model_name or DEFAULT_API_MODEL_NAME).strip()
         if not selected_model.startswith("gemini-"):
-            raise ValueError("GitPulse's API mode requires a Gemini API model ID.")
+            raise ModelConfigError(
+                "GitPulse's API mode requires a Gemini API model ID starting with 'gemini-'; "
+                "check GITPULSE_API_MODEL or --model."
+            )
         model = Gemini(model=selected_model)
     else:
-        raise ValueError(f"Unsupported model mode: {mode!r}.")
+        raise ModelConfigError(f"Unsupported model mode: {mode!r}.")
 
     return LlmAgent(
         name="gitpulse_reviewer",
@@ -63,7 +103,12 @@ def create_agent(
     )
 
 
-root_agent = create_agent()
+def __getattr__(name: str) -> LlmAgent:
+    # ADK tooling looks up root_agent; building it lazily keeps a bad Ollama setting
+    # from breaking Gemini API mode at import time.
+    if name == "root_agent":
+        return create_agent()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 async def _run_agent(
@@ -79,7 +124,11 @@ async def _run_agent(
     )
     runner = Runner(
         app_name=APP_NAME,
-        agent=create_agent(mode=mode, model_name=model_name),
+        agent=create_agent(
+            mode=mode,
+            model_name=model_name,
+            num_ctx=_ollama_context_size(prompt) if mode == "ollama" else None,
+        ),
         session_service=session_service,
     )
     message = types.Content(role="user", parts=[types.Part(text=prompt)])

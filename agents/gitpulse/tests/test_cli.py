@@ -1,11 +1,14 @@
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from google.adk.workflow._errors import DynamicNodeFailError
 
 from agents.gitpulse import cli
-from agents.gitpulse.agent import create_agent
-from agents.gitpulse.core import GitPulseError, LintFinding, SecurityFinding
+from agents.gitpulse.agent import _ollama_context_size, create_agent
+from agents.gitpulse.core import GitPulseError, LintFinding, ModelConfigError, SecurityFinding
 
 
 def _write_diff(path: Path) -> str:
@@ -95,9 +98,7 @@ def test_cli_refuses_overwriting_existing_report(tmp_path: Path) -> None:
     _write_diff(diff_path)
     output_path.write_text("keep me", encoding="utf-8")
 
-    exit_code = cli.main(
-        ["review", "--diff-file", str(diff_path), "--output", str(output_path)]
-    )
+    exit_code = cli.main(["review", "--diff-file", str(diff_path), "--output", str(output_path)])
 
     assert exit_code == 2
     assert output_path.read_text(encoding="utf-8") == "keep me"
@@ -116,6 +117,98 @@ def test_gemini_api_mode_builds_documented_model_without_network(monkeypatch) ->
     agent = create_agent(mode="gemini-api", model_name="gemini-3.5-flash-lite")
 
     assert agent.model.model == "gemini-3.5-flash-lite"
+
+
+def test_review_from_subdirectory_lints_the_reviewed_commit_not_the_checkout(tmp_path: Path) -> None:
+    repository = tmp_path / "repo"
+    (repository / "sub").mkdir(parents=True)
+
+    def git(*arguments: str) -> None:
+        subprocess.run(["git", "-C", str(repository), *arguments], check=True, capture_output=True)
+
+    git("init", "--initial-branch=main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("config", "commit.gpgsign", "false")
+    git("config", "diff.noprefix", "true")
+    (repository / "sub" / "keep.txt").write_text("keep\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "chore: init")
+    git("checkout", "-b", "feature")
+    (repository / "sub" / "unused.py").write_text("import os\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "feat: add module")
+    git("checkout", "main")
+    output_path = tmp_path / "review.md"
+
+    exit_code = cli.main(
+        [
+            "review",
+            "--base",
+            "main",
+            "--head-ref",
+            "feature",
+            "--repository",
+            str(repository / "sub"),
+            "--output",
+            str(output_path),
+        ]
+    )
+
+    report = output_path.read_text(encoding="utf-8")
+    assert exit_code == 1
+    assert "- `sub/unused.py:1` **F401**" in report
+    assert not list(repository.rglob(".ruff_cache"))
+
+
+def test_unrecognized_provider_error_still_writes_report(tmp_path: Path, monkeypatch) -> None:
+    diff_path = tmp_path / "change.diff"
+    _write_diff(diff_path)
+    output_path = tmp_path / "review.md"
+
+    class ProviderError(Exception):
+        pass
+
+    def fail_model(*_: object) -> None:
+        raise ProviderError("bad gateway")
+
+    monkeypatch.setattr(cli, "run_model_review", fail_model)
+    exit_code = cli.main(
+        ["review", "--diff-file", str(diff_path), "--mode", "ollama", "--output", str(output_path)]
+    )
+
+    assert exit_code == 3
+    assert "Possible hardcoded credential" in output_path.read_text(encoding="utf-8")
+
+
+def test_offline_cli_does_not_import_model_libraries() -> None:
+    script = "import sys, agents.gitpulse.cli; print('litellm' in sys.modules or 'google.adk' in sys.modules)"
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[3],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.stdout.strip() == "False"
+
+
+def test_local_ollama_requests_bypass_the_http_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://localhost:11434")
+    monkeypatch.setenv("NO_PROXY", ".example.com")
+    monkeypatch.setenv("no_proxy", ".example.com")
+
+    create_agent(mode="ollama", model_name="gemma3:4b")
+
+    assert os.environ["no_proxy"] == ".example.com,localhost"
+
+
+def test_ollama_context_grows_with_the_diff_and_rejects_oversized_diffs() -> None:
+    assert _ollama_context_size("x" * 60_000) >= 20_000
+    with pytest.raises(ModelConfigError, match="review a smaller change"):
+        _ollama_context_size("x" * 200_000)
 
 
 def test_commit_linter_cli_accepts_and_rejects_headers(capsys) -> None:
@@ -145,6 +238,7 @@ def test_branch_review_includes_ruff_findings_and_security_findings(
         lambda *_args, **_kwargs: (Path("config.py"),),
     )
     monkeypatch.setattr(cli, "run_ruff_linter", lambda *_args, **_kwargs: [lint_finding])
+    monkeypatch.setattr(cli, "get_repository_root", lambda _: tmp_path)
 
     exit_code = cli.main(
         [
@@ -183,6 +277,7 @@ def test_ruff_failure_does_not_suppress_security_findings(tmp_path: Path, monkey
         raise GitPulseError("Ruff unavailable")
 
     monkeypatch.setattr(cli, "run_ruff_linter", fail_linter)
+    monkeypatch.setattr(cli, "get_repository_root", lambda _: tmp_path)
     exit_code = cli.main(
         [
             "review",

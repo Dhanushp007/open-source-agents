@@ -39,14 +39,8 @@ def test_scanner_reports_added_credentials_without_exposing_value() -> None:
 
 
 def test_scanner_ignores_removed_lines_and_diff_headers() -> None:
-    removed_line = "-pass" + "word = \"" + "synthetic-" + "credential-value\"\n"
-    diff = (
-        "--- a/old.py\n"
-        "+++ b/new.py\n"
-        "@@ -1 +1 @@\n"
-        + removed_line
-        + "+safe = True\n"
-    )
+    removed_line = "-pass" + 'word = "' + "synthetic-" + 'credential-value"\n'
+    diff = "--- a/old.py\n+++ b/new.py\n@@ -1 +1 @@\n" + removed_line + "+safe = True\n"
 
     assert scan_diff(diff) == []
 
@@ -54,12 +48,7 @@ def test_scanner_ignores_removed_lines_and_diff_headers() -> None:
 def test_scanner_reports_eval_and_ignores_placeholder_credentials() -> None:
     key_name = "api" + "_key"
     dynamic_call = "ev" + "al(user_input)"
-    diff = (
-        "+++ b/app.py\n"
-        "@@ -0,0 +1,2 @@\n"
-        f'+{key_name} = "your_api_key_here"\n'
-        f"+{dynamic_call}\n"
-    )
+    diff = f'+++ b/app.py\n@@ -0,0 +1,2 @@\n+{key_name} = "your_api_key_here"\n+{dynamic_call}\n'
 
     findings = scan_diff(diff)
 
@@ -67,16 +56,79 @@ def test_scanner_reports_eval_and_ignores_placeholder_credentials() -> None:
     assert findings[0].line_number == 2
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        'DB_PASSWORD = "{}"',
+        '"api_key": "{}"',
+        'clientSecret: "{}"',
+        'AWS_SECRET_ACCESS_KEY="{}"',
+        'x = 1\x0c api_key = "{}"',
+    ],
+)
+def test_scanner_catches_and_redacts_common_credential_spellings(template: str) -> None:
+    fake_value = "synthetic-" + "credential-value"
+    line = template.format(fake_value)
+    diff = f"+++ b/app.py\n@@ -0,0 +1 @@\n+{line}\n"
+
+    assert [finding.category for finding in scan_diff(diff)] == ["hardcoded-credential"]
+    assert fake_value not in redact_sensitive_values(diff)
+
+
+@pytest.mark.parametrize(
+    ("file_path", "template"),
+    [
+        (".env", "DB_PASSWORD={}"),
+        ("deploy/values.yaml", "  - api_key: {}"),
+        ("settings.ini", "secret_key = {} # rotate"),
+    ],
+)
+def test_scanner_catches_unquoted_credentials_in_config_files(file_path: str, template: str) -> None:
+    fake_value = "synthetic-" + "credential-value"
+    diff = (
+        f"--- a/{file_path}\n+++ b/{file_path}\n@@ -1 +1 @@\n"
+        f"-{template.format(fake_value)}\n+{template.format(fake_value)}\n"
+    )
+
+    assert [finding.category for finding in scan_diff(diff)] == ["hardcoded-credential"]
+    assert fake_value not in redact_sensitive_values(diff)
+
+
+@pytest.mark.parametrize(
+    ("file_path", "line"),
+    [
+        ("app.py", "password = load_password_from_vault()"),
+        ("compose.yaml", "DB_PASSWORD: ${DB_PASSWORD}"),
+        ("values.yaml", "password: {{ .Values.password }}"),
+    ],
+)
+def test_scanner_leaves_code_and_variable_references_alone(file_path: str, line: str) -> None:
+    diff = f"+++ b/{file_path}\n@@ -0,0 +1 @@\n+{line}\n"
+
+    assert scan_diff(diff) == []
+    assert line in redact_sensitive_values(diff)
+
+
+def test_scanner_tracks_files_in_plain_unified_diffs() -> None:
+    key_name = "api" + "_key"
+    diff = (
+        "--- a/one.py\n"
+        "+++ b/one.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+safe = True\n"
+        "--- a/two words.py\n"
+        "+++ b/two words.py\t\n"
+        "@@ -0,0 +1 @@\n"
+        f'+{key_name} = "synthetic-credential-value"\n'
+    )
+
+    assert [(finding.file_path, finding.line_number) for finding in scan_diff(diff)] == [("two words.py", 1)]
+
+
 def test_redactor_removes_private_key_block_contents() -> None:
     key_begin = "-----BEGIN " + "PRIVATE KEY-----"
     key_end = "-----END " + "PRIVATE KEY-----"
-    diff = (
-        "+++ b/key.txt\n"
-        "@@ -0,0 +1,3 @@\n"
-        f"+{key_begin}\n"
-        "+synthetic-private-key-material\n"
-        f"+{key_end}\n"
-    )
+    diff = f"+++ b/key.txt\n@@ -0,0 +1,3 @@\n+{key_begin}\n+synthetic-private-key-material\n+{key_end}\n"
 
     redacted = redact_sensitive_values(diff)
 
@@ -116,7 +168,7 @@ def test_gitleaks_backend_normalizes_findings_without_exposing_secret() -> None:
                 [
                     {
                         "RuleID": "generic-api-key",
-                        "File": "stdin",
+                        "File": "",
                         "StartLine": 4,
                         "Secret": sample_value,
                         "Match": f"token = {sample_value}",
@@ -150,15 +202,18 @@ def test_gitleaks_backend_accepts_clean_report(tmp_path: Path) -> None:
 
 
 def test_gitleaks_backend_reports_missing_executable() -> None:
-    with patch(
-        "agents.gitpulse.core.subprocess.run",
-        side_effect=FileNotFoundError,
-    ), pytest.raises(GitPulseError, match="Gitleaks was not found"):
+    with (
+        patch(
+            "agents.gitpulse.core.subprocess.run",
+            side_effect=FileNotFoundError,
+        ),
+        pytest.raises(GitPulseError, match="Gitleaks was not found"),
+    ):
         run_gitleaks_scanner("diff")
 
 
 def test_gitleaks_git_backend_scans_the_resolved_commit_range(tmp_path: Path) -> None:
-    fake_secret = "synthetic-" + "gitleaks-secret-value"
+    sample_value = "synthetic-" + "gitleaks-secret-value"
 
     def gitleaks_call(command: list[str], **_: object) -> CompletedProcess[str]:
         report_argument = next(argument for argument in command if argument.startswith("--report-path="))
@@ -170,7 +225,7 @@ def test_gitleaks_git_backend_scans_the_resolved_commit_range(tmp_path: Path) ->
                         "RuleID": "generic-api-key",
                         "File": "src/config.py",
                         "StartLine": 7,
-                        "Secret": fake_secret,
+                        "Secret": sample_value,
                     }
                 ]
             ),
@@ -192,4 +247,4 @@ def test_gitleaks_git_backend_scans_the_resolved_commit_range(tmp_path: Path) ->
     assert f"--log-opts={'b' * 40}..{'d' * 40}" in command
     assert str(tmp_path.resolve()) in command
     assert findings[0].file_path == "src/config.py"
-    assert fake_secret not in findings[0].message
+    assert sample_value not in findings[0].message

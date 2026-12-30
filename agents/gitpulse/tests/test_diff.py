@@ -32,7 +32,15 @@ def _successful_git_call(command: list[str], **_: object) -> CompletedProcess[st
         return _git_response("b" * 40 + "\n")
     if arguments == ["merge-base", "a" * 40, "d" * 40]:
         return _git_response("e" * 40 + "\n")
-    diff_prefix = ["diff", "--no-ext-diff", "--no-color", "--unified=3"]
+    diff_prefix = [
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "--unified=3",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
     if arguments in (
         diff_prefix + ["b" * 40, "c" * 40, "--"],
         diff_prefix + ["b" * 40, "--"],
@@ -60,6 +68,9 @@ def test_get_branch_diff_includes_tracked_worktree_when_requested(tmp_path: Path
         "--no-ext-diff",
         "--no-color",
         "--unified=3",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "b" * 40,
         "--",
     ]
@@ -75,6 +86,9 @@ def test_get_branch_diff_accepts_an_alternate_local_head_ref(tmp_path: Path) -> 
         "--no-ext-diff",
         "--no-color",
         "--unified=3",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "e" * 40,
         "d" * 40,
         "--",
@@ -87,9 +101,12 @@ def test_get_branch_diff_rejects_invalid_base_ref(tmp_path: Path) -> None:
             return _git_response("C:/repo\n")
         return _git_response(returncode=128)
 
-    with patch("agents.gitpulse.core.subprocess.run", side_effect=invalid_ref_call), pytest.raises(
-        DiffError,
-        match="does not resolve",
+    with (
+        patch("agents.gitpulse.core.subprocess.run", side_effect=invalid_ref_call),
+        pytest.raises(
+            DiffError,
+            match="does not resolve",
+        ),
     ):
         get_branch_diff("missing-ref", tmp_path)
 
@@ -101,9 +118,12 @@ def test_get_branch_diff_rejects_empty_diff(tmp_path: Path) -> None:
             return _git_response()
         return result
 
-    with patch("agents.gitpulse.core.subprocess.run", side_effect=empty_diff_call), pytest.raises(
-        DiffError,
-        match="No changes were found",
+    with (
+        patch("agents.gitpulse.core.subprocess.run", side_effect=empty_diff_call),
+        pytest.raises(
+            DiffError,
+            match="No changes were found",
+        ),
     ):
         get_branch_diff("upstream/main", tmp_path)
 
@@ -115,9 +135,12 @@ def test_get_branch_diff_rejects_oversized_diff(tmp_path: Path) -> None:
             return _git_response("x" * 20)
         return result
 
-    with patch("agents.gitpulse.core.subprocess.run", side_effect=large_diff_call), pytest.raises(
-        DiffError,
-        match="exceeds the 10-byte limit",
+    with (
+        patch("agents.gitpulse.core.subprocess.run", side_effect=large_diff_call),
+        pytest.raises(
+            DiffError,
+            match="exceeds the 10-byte limit",
+        ),
     ):
         get_branch_diff("upstream/main", tmp_path, max_bytes=10)
 
@@ -143,14 +166,13 @@ def test_get_changed_python_files_returns_existing_in_repo_files(tmp_path: Path)
             "--diff-filter=ACMR",
             "-z",
             "b" * 40,
-            "c" * 40,
             "--",
         ]:
             return _git_response("src/main.py\0README.md\0missing.py\0")
         raise AssertionError(f"Unexpected git command: {arguments!r}")
 
     with patch("agents.gitpulse.core.subprocess.run", side_effect=changed_files_call) as run:
-        changed_files = get_changed_python_files("upstream/main", tmp_path)
+        changed_files = get_changed_python_files("upstream/main", tmp_path, include_worktree=True)
 
     assert changed_files == (Path("src/main.py"),)
     assert all(call.kwargs["shell"] is False for call in run.call_args_list)
@@ -196,8 +218,7 @@ def test_run_ruff_linter_parses_json_diagnostics(tmp_path: Path) -> None:
     python_file = tmp_path / "main.py"
     python_file.write_text("import unused\n", encoding="utf-8")
     diagnostic = (
-        '[{"filename":"main.py","code":"F401",'
-        '"message":"unused import","location":{"row":1,"column":1}}]'
+        '[{"filename":"main.py","code":"F401","message":"unused import","location":{"row":1,"column":1}}]'
     )
     result = CompletedProcess(args=["ruff"], returncode=1, stdout=diagnostic, stderr="")
 

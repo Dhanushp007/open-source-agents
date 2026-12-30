@@ -149,6 +149,24 @@ def test_report_explains_gitleaks_failure_and_model_skip() -> None:
     assert "AI review skipped because the dedicated scanner did not complete" in report
 
 
+def test_model_review_treats_blank_scope_as_none_and_report_quotes_backticks() -> None:
+    response = json.dumps(
+        {
+            "change_type": "fix",
+            "scope": "",
+            "summary": "handle `None` input",
+            "change_summary": [],
+            "recommendations": [],
+        }
+    )
+
+    review = parse_model_review(f"```\n{response}\n```")
+    report = render_report("main", [], review, model_status="completed")
+
+    assert review.scope is None
+    assert "``fix: handle `None` input``" in report
+
+
 def test_write_report_refuses_overwrite_by_default(tmp_path) -> None:
     destination = tmp_path / "review.md"
     destination.write_text("existing", encoding="utf-8")
